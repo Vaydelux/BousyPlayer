@@ -1,0 +1,85 @@
+name: Private portfolio screenshot capture — BousyPlayer Android
+on:
+  push:
+    branches: [evidence/portfolio-capture-20261201]
+    paths: ['.github/workflows/portfolio-private-capture.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '6977910313c4fc154a4d8bc513041e32b13304ca'
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = '6977910313c4fc154a4d8bc513041e32b13304ca'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Prepare Android SDK and empty evidence directory
+        run: |
+          set -euo pipefail
+          sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)"
+          test -n "$sdkmanager"
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" --install "platforms;android-36" "build-tools;36.0.0"
+          if [[ -e /dev/kvm ]]; then sudo chmod a+rw /dev/kvm; fi
+          mkdir "$RUNNER_TEMP/private-captures"
+          cat > "$RUNNER_TEMP/capture-player.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          gradle --no-daemon :app:assembleDebug -PciEmulatorAbi=true
+          mapfile -t apks < <(find app/build/outputs/apk/debug -name '*x86_64*.apk')
+          test "${#apks[@]}" -eq 1
+          adb install "${apks[0]}"
+          adb shell pm clear com.vaydelux.bousyplayer
+          adb shell svc wifi disable
+          adb shell svc data disable
+          adb shell am start -W -n com.vaydelux.bousyplayer/.MainActivity
+          sleep 5
+          adb shell dumpsys activity activities | grep -E 'ResumedActivity|topResumedActivity' | grep -F com.vaydelux.bousyplayer
+          adb exec-out screencap -p > "$RUNNER_TEMP/private-captures/empty-player.png"
+          adb shell settings put system accelerometer_rotation 0
+          adb shell settings put system user_rotation 1
+          sleep 3
+          adb shell dumpsys activity activities | grep -E 'ResumedActivity|topResumedActivity' | grep -F com.vaydelux.bousyplayer
+          adb exec-out screencap -p > "$RUNNER_TEMP/private-captures/empty-player-landscape.png"
+          python3 - <<'PY'
+          import os,pathlib,hashlib,json,struct
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'private-captures'
+          rows=[]
+          for p in sorted(root.glob('*.png')):
+              data=p.read_bytes(); assert data[:8]==b'\x89PNG\r\n\x1a\n'
+              w,h=struct.unpack('>II',data[16:24]); assert w>=240 and h>=240
+              rows.append({'file':p.name,'width':w,'height':h,'sha256':hashlib.sha256(data).hexdigest()})
+          assert len(rows)==2
+          assert rows[0]['width']>rows[0]['height'] and rows[1]['height']>rows[1]['width']
+          (root/'receipt.json').write_text(json.dumps({'source':'6977910313c4fc154a4d8bc513041e32b13304ca','scope':'empty app on Android x86_64 emulator, no media or playback','ownerApproval':False,'results':rows},indent=2)+'\n')
+          PY
+          SH
+          chmod +x "$RUNNER_TEMP/capture-player.sh"
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: aosp_atd
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 2048M
+          emulator-boot-timeout: 900
+          disable-linux-hw-accel: auto
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash "$RUNNER_TEMP/capture-player.sh"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: bousyplayer-private-portfolio-review
+          path: ${{ runner.temp }}/private-captures/
+          if-no-files-found: error
+          retention-days: 7
